@@ -15,10 +15,14 @@ import {
   checkTikTokAccountsContent,
   checkTikTokAccountsLive,
 } from "./tiktok.js";
-import { ensureRegistrationPanel } from "./registration.js";
+import {
+  ensureRegistrationPanel,
+  updateRegisteredStreamersCache,
+} from "./registration.js";
 
 let monitorTimer = null;
 let isRunningCycle = false;
+let consecutiveDbFailures = 0;
 const notifiedStreamsCache = new Set();
 const contentMonitorBootMs = Date.now() - 5 * 60 * 1000;
 
@@ -387,7 +391,8 @@ async function handleAccountOfflineTransition(account, nowIso) {
       accountId: account.id,
       platform: account.platform,
       username: account.username,
-    }
+    },
+    { persistDb: true }
   );
 
   return true;
@@ -406,16 +411,39 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
       .eq("is_active", true);
 
     if (error) {
+      consecutiveDbFailures += 1;
       logger.error(
         "MONITOR",
-        `Gagal mengambil daftar akun: ${error.message}`
+        `Gagal mengambil daftar akun dari Supabase: ${error.message}`,
+        {
+          location: "src/services/notification.js -> runLiveMonitorCycle",
+          errorDetails: error.details || error.message,
+          errorCode: error.code || undefined,
+          consecutiveFailures: consecutiveDbFailures,
+        }
       );
       return;
     }
 
+    if (consecutiveDbFailures > 0) {
+      logger.info(
+        "MONITOR",
+        `Koneksi database Supabase pulih kembali setelah ${consecutiveDbFailures} siklus gagal.`,
+        {
+          location: "src/services/notification.js -> runLiveMonitorCycle",
+          recoveredAfterFailures: consecutiveDbFailures,
+        },
+        { persistDb: true }
+      );
+      consecutiveDbFailures = 0;
+    }
+
     if (!accounts || accounts.length === 0) {
+      updateRegisteredStreamersCache([]);
       return;
     }
+
+    updateRegisteredStreamersCache(accounts);
 
     const youtubeAccounts = accounts.filter((a) => a.platform === "youtube");
     const tiktokAccounts = accounts.filter((a) => a.platform === "tiktok");
@@ -481,10 +509,12 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
             liveResult,
             nowIso
           );
+          account.is_live = true;
           if (transitioned) panelNeedsRefresh = true;
         } else if (liveResult.available !== false) {
           if (account.is_live) {
             await handleAccountOfflineTransition(account, nowIso);
+            account.is_live = false;
             panelNeedsRefresh = true;
           } else {
             unchangedOfflineIds.push(account.id);
@@ -495,6 +525,7 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
           "MONITOR",
           `Error saat memproses status ${account.username}: ${err.message}`,
           {
+            location: "src/services/notification.js -> runLiveMonitorCycle",
             accountId: account.id,
             platform: account.platform,
             username: account.username,
@@ -502,6 +533,8 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
         );
       }
     }
+
+    updateRegisteredStreamersCache(accounts);
 
     if (unchangedOfflineIds.length > 0) {
       await supabase
