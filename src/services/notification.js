@@ -416,7 +416,6 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
         "MONITOR",
         `Gagal mengambil daftar akun dari Supabase: ${error.message}`,
         {
-          location: "src/services/notification.js -> runLiveMonitorCycle",
           errorDetails: error.details || error.message,
           errorCode: error.code || undefined,
           consecutiveFailures: consecutiveDbFailures,
@@ -430,7 +429,6 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
         "MONITOR",
         `Koneksi database Supabase pulih kembali setelah ${consecutiveDbFailures} siklus gagal.`,
         {
-          location: "src/services/notification.js -> runLiveMonitorCycle",
           recoveredAfterFailures: consecutiveDbFailures,
         },
         { persistDb: true }
@@ -525,7 +523,6 @@ export async function runLiveMonitorCycle(client, { force = false } = {}) {
           "MONITOR",
           `Error saat memproses status ${account.username}: ${err.message}`,
           {
-            location: "src/services/notification.js -> runLiveMonitorCycle",
             accountId: account.id,
             platform: account.platform,
             username: account.username,
