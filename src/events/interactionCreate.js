@@ -162,7 +162,6 @@ export default {
     } catch (error) {
       if (
         error?.code === 40060 ||
-        error?.code === 10062 ||
         String(error?.message || "").includes("already been acknowledged")
       ) {
         return;
@@ -170,10 +169,28 @@ export default {
 
       const elapsed = Date.now() - startTime;
       const safeMessage = sanitizeUserErrorMessage(error?.message);
+
+      if (error?.code === 10062) {
+        logger.error(
+          "INTERACTION",
+          `Interaksi Discord timeout atau kedaluwarsa pada customId=${interaction.customId || "unknown"} (${elapsed}ms): ${safeMessage}`,
+          {
+            location: "src/events/interactionCreate.js -> execute",
+            customId: interaction.customId || "unknown",
+            userId: interaction.user?.id,
+            username: interaction.user?.username,
+            elapsedMs: elapsed,
+            errorCode: 10062,
+          }
+        );
+        return;
+      }
+
       logger.error(
         "INTERACTION",
-        `customId=${interaction.customId || "unknown"} user=${interaction.user?.id} (${elapsed}ms): ${safeMessage}`,
+        `Gagal memproses interaksi customId=${interaction.customId || "unknown"} oleh user=${interaction.user?.username || interaction.user?.id} (${elapsed}ms): ${safeMessage}`,
         {
+          location: "src/events/interactionCreate.js -> execute",
           customId: interaction.customId || "unknown",
           userId: interaction.user?.id,
           username: interaction.user?.username,
@@ -205,10 +222,12 @@ export default {
       } catch (replyErr) {
         logger.error(
           "INTERACTION",
-          `Gagal mengirim pesan error interaksi: ${sanitizeUserErrorMessage(replyErr?.message)}`,
+          `Gagal mengirim balasan error interaksi: ${sanitizeUserErrorMessage(replyErr?.message)}`,
           {
+            location: "src/events/interactionCreate.js -> execute (reply fallback)",
             customId: interaction.customId || "unknown",
             userId: interaction.user?.id,
+            errorCode: replyErr?.code,
           }
         );
       }
