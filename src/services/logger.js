@@ -325,19 +325,14 @@ function formatDiscordLogBlock(entry) {
     `Pesan    : ${entry.message}`,
   ];
 
-  const location = entry.metadata?.location || null;
   const cause = entry.metadata?.cause || null;
 
-  if (location) {
-    lines.push(`Lokasi   : ${location}`);
-  }
   if (cause) {
     lines.push(`Penyebab : ${cause}`);
   }
 
   if (entry.metadata) {
     const restMeta = { ...entry.metadata };
-    delete restMeta.location;
     delete restMeta.cause;
     if (Object.keys(restMeta).length > 0) {
       lines.push(`Detail   : ${JSON.stringify(restMeta)}`);
