@@ -496,12 +496,11 @@ export async function checkYouTubeAccountsLive(accounts = [], { force = false } 
       for (const video of videosData?.items || []) {
         returnedVideoIds.add(video.id);
         const broadcastContent = video.snippet?.liveBroadcastContent || "none";
-        const isLiveBroadcast = broadcastContent === "live";
-        const hasActiveStreamTime =
-          Boolean(video.liveStreamingDetails?.actualStartTime) &&
+        const isLiveBroadcast =
+          broadcastContent === "live" &&
           !video.liveStreamingDetails?.actualEndTime;
 
-        if ((isLiveBroadcast || hasActiveStreamTime) && video.snippet?.channelId) {
+        if (isLiveBroadcast && video.snippet?.channelId) {
           liveVideoByChannelId.set(video.snippet.channelId, {
             isLive: true,
             available: true,
