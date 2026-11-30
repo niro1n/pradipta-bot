@@ -262,7 +262,7 @@ export async function updateMemberPresence(client, { forceFetch = false } = {}) 
 
   logger.info(
     "PRESENCE",
-    `Watching ${slides.map((s) => s.name).join(" ↔ ")} (Total: ${totalCount} | Non-APP: ${humanCount} | APP dilewati: ${appCount})`
+    `Watching ${slides.map((s) => s.name).join(" | ")} (Total: ${totalCount} | Non-APP: ${humanCount} | APP dilewati: ${appCount})`
   );
 
   return {
