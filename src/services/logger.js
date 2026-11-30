@@ -1,7 +1,6 @@
 import { appendFile, mkdir, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { EmbedBuilder } from "discord.js";
 import config from "../config/config.js";
 import supabase from "./database.js";
 
@@ -17,9 +16,12 @@ const DEDUPE_WINDOW_MS = 3 * 60 * 1000;
 const DB_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 const DB_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const DB_RETENTION_DAYS = 14;
+const DISCORD_BATCH_FLUSH_MS = 1200;
 
 const recentLogs = [];
 const dedupeMap = new Map();
+const discordLogQueue = [];
+let discordFlushTimer = null;
 let logDirReady = false;
 let discordClient = null;
 let dbTableAvailable = true;
@@ -35,6 +37,18 @@ function getSecretsList() {
   ].filter((s) => typeof s === "string" && s.length >= 8);
 }
 
+export function stripEmojis(text) {
+  if (typeof text !== "string") return "";
+  return text
+    .replace(
+      /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]/gu,
+      ""
+    )
+    .replace(/[↔•・]/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 export function sanitizeLogText(input) {
   if (input === null || input === undefined) return "";
   let text =
@@ -47,7 +61,125 @@ export function sanitizeLogText(input) {
   for (const secret of getSecretsList()) {
     text = text.replaceAll(secret, "[REDACTED]");
   }
-  return text;
+  return stripEmojis(text);
+}
+
+export function extractErrorDetails(error) {
+  if (!error) return null;
+
+  const msg = sanitizeLogText(
+    typeof error === "string" ? error : error.message || String(error)
+  );
+  const cause = error?.cause || {};
+  const code =
+    error?.code ||
+    cause?.code ||
+    (msg.match(/code=([A-Z0-9_]+)/i)?.[1] ?? null);
+  const syscall =
+    error?.syscall ||
+    cause?.syscall ||
+    (msg.match(/syscall=([a-z0-9_]+)/i)?.[1] ?? null);
+  const host =
+    error?.hostname ||
+    cause?.hostname ||
+    (msg.match(/host=([a-z0-9.-]+)/i)?.[1] ?? null);
+  const endpoint = msg.match(/endpoint=([^\s,)]+)/i)?.[1] ?? null;
+  const details = error?.details ? sanitizeLogText(error.details) : null;
+  const hint = error?.hint ? sanitizeLogText(error.hint) : null;
+
+  return {
+    name: error?.name || "Error",
+    message: msg,
+    code: code || undefined,
+    syscall: syscall || undefined,
+    host: host || undefined,
+    endpoint: endpoint || undefined,
+    details: details || undefined,
+    hint: hint || undefined,
+  };
+}
+
+export function diagnoseErrorCause(message, metadata = null) {
+  const combined = `${message || ""} ${JSON.stringify(metadata || {})}`;
+
+  if (
+    combined.includes("10062") ||
+    combined.includes("Unknown interaction")
+  ) {
+    return "Interaksi Discord kedaluwarsa karena waktu respons melebihi batas 3 detik Discord API (latensi jaringan container ke Discord terlalu tinggi atau token interaksi sudah habis).";
+  }
+
+  if (
+    combined.includes("40060") ||
+    combined.includes("already been acknowledged")
+  ) {
+    return "Interaksi sudah direspons sebelumnya (kemungkinan klik ganda atau ada lebih dari satu instance bot yang aktif).";
+  }
+
+  if (
+    combined.includes("50035") ||
+    combined.includes("Invalid Form Body")
+  ) {
+    return "Payload atau komponen pesan yang dikirim ke Discord API tidak valid (contoh: duplikasi custom_id atau format field melebihi batas).";
+  }
+
+  if (
+    combined.includes("50001") ||
+    combined.includes("50013") ||
+    combined.includes("Missing Access") ||
+    combined.includes("Missing Permissions")
+  ) {
+    return "Bot tidak memiliki izin (permission) untuk membaca atau mengirim pesan di channel Discord tersebut.";
+  }
+
+  if (
+    combined.includes("EAI_AGAIN") ||
+    combined.includes("ENOTFOUND") ||
+    combined.includes("getaddrinfo")
+  ) {
+    return "Gagal melakukan resolusi DNS dari server hosting ke domain tujuan (gangguan DNS atau koneksi keluar pada container hosting).";
+  }
+
+  if (
+    combined.includes("UND_ERR_CONNECT_TIMEOUT") ||
+    combined.includes("ETIMEDOUT") ||
+    combined.includes("TimeoutError") ||
+    combined.includes("AbortError") ||
+    combined.includes("aborted due to timeout")
+  ) {
+    return "Koneksi ke server tujuan melebihi batas waktu (timeout 8-10 detik) karena jaringan container lambat atau server tujuan tidak merespons.";
+  }
+
+  if (
+    combined.includes("ECONNRESET") ||
+    combined.includes("UND_ERR_SOCKET") ||
+    combined.includes("socket hang up")
+  ) {
+    return "Koneksi soket TCP terputus secara tiba-tiba oleh server tujuan atau firewall jaringan hosting (connection reset).";
+  }
+
+  if (combined.includes("fetch failed")) {
+    return "Permintaan HTTP gagal dikirim dari container server (koneksi jaringan keluar dari server hosting ke endpoint tujuan terputus sementara).";
+  }
+
+  if (
+    combined.includes("quotaExceeded") ||
+    combined.includes("dailyLimitExceeded")
+  ) {
+    return "Kuota harian YouTube Data API v3 telah mencapai batas maksimal dan bot sedang menerapkan masa jeda (cooldown 30 menit).";
+  }
+
+  if (
+    combined.includes("bukan TikTok") ||
+    combined.includes("bukan YouTube") ||
+    combined.includes("tidak valid") ||
+    combined.includes("tidak ditemukan") ||
+    combined.includes("tidak dikenali")
+  ) {
+    return "Input URL atau username yang dimasukkan pengguna tidak sesuai format platform atau akun tidak ditemukan secara publik.";
+  }
+
+  return null;
 }
 
 function sanitizeMetadata(meta) {
@@ -55,14 +187,13 @@ function sanitizeMetadata(meta) {
   try {
     const raw = JSON.stringify(meta, (_key, value) => {
       if (value instanceof Error) {
-        return {
-          name: value.name,
-          message: sanitizeLogText(value.message),
-          code: value.code || undefined,
-        };
+        return extractErrorDetails(value);
       }
       if (typeof value === "bigint") {
         return value.toString();
+      }
+      if (typeof value === "string") {
+        return sanitizeLogText(value);
       }
       return value;
     });
@@ -169,10 +300,63 @@ async function writeToDatabaseLog(entry) {
   } catch {}
 }
 
-async function forwardToDiscordLogChannel(entry) {
+function formatWibTimestamp(isoString) {
+  try {
+    const date = new Date(isoString);
+    const formatted = new Intl.DateTimeFormat("id-ID", {
+      timeZone: config.bot?.timezone || "Asia/Jakarta",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(date);
+    return `${formatted.replace(/\./g, ":")} WIB`;
+  } catch {
+    return isoString;
+  }
+}
+
+function formatDiscordLogBlock(entry) {
+  const lines = [
+    `[${formatWibTimestamp(entry.timestamp)}] [${entry.level.toUpperCase()}] [${entry.category}]`,
+    `Pesan    : ${entry.message}`,
+  ];
+
+  const location = entry.metadata?.location || null;
+  const cause = entry.metadata?.cause || null;
+
+  if (location) {
+    lines.push(`Lokasi   : ${location}`);
+  }
+  if (cause) {
+    lines.push(`Penyebab : ${cause}`);
+  }
+
+  if (entry.metadata) {
+    const restMeta = { ...entry.metadata };
+    delete restMeta.location;
+    delete restMeta.cause;
+    if (Object.keys(restMeta).length > 0) {
+      lines.push(`Detail   : ${JSON.stringify(restMeta)}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+async function flushDiscordLogQueue() {
+  discordFlushTimer = null;
+  if (discordLogQueue.length === 0) return;
+
   const logChannelId = config.channels?.logChannelId;
-  if (!logChannelId || !discordClient?.isReady?.()) return;
-  if (entry.level !== "error" && entry.level !== "warn") return;
+  if (!logChannelId || !discordClient?.isReady?.()) {
+    return;
+  }
+
+  const batch = discordLogQueue.splice(0, discordLogQueue.length);
 
   try {
     const channel =
@@ -181,26 +365,50 @@ async function forwardToDiscordLogChannel(entry) {
 
     if (!channel || !channel.isTextBased()) return;
 
-    const color = entry.level === "error" ? 0xed4245 : 0xfee75c;
-    const embed = new EmbedBuilder()
-      .setColor(color)
-      .setTitle(`${entry.level.toUpperCase()} • ${entry.category}`)
-      .setDescription(entry.message.slice(0, 2000))
-      .setTimestamp(new Date(entry.timestamp));
-
-    if (entry.metadata) {
-      const metaText = JSON.stringify(entry.metadata).slice(0, 1000);
-      embed.addFields({
-        name: "METADATA",
-        value: `\`\`\`json\n${metaText}\n\`\`\``,
-      });
+    let currentChunk = "";
+    for (const entry of batch) {
+      const block = formatDiscordLogBlock(entry);
+      if (currentChunk.length + block.length + 10 > 1900) {
+        if (currentChunk) {
+          await channel.send({
+            content: `\`\`\`text\n${currentChunk}\n\`\`\``,
+            allowedMentions: { parse: [] },
+          });
+        }
+        currentChunk = block;
+      } else {
+        currentChunk = currentChunk ? `${currentChunk}\n\n${block}` : block;
+      }
     }
 
-    await channel.send({
-      embeds: [embed],
-      allowedMentions: { parse: [] },
-    });
+    if (currentChunk) {
+      await channel.send({
+        content: `\`\`\`text\n${currentChunk}\n\`\`\``,
+        allowedMentions: { parse: [] },
+      });
+    }
   } catch {}
+}
+
+function enqueueDiscordLog(entry) {
+  const logChannelId = config.channels?.logChannelId;
+  if (!logChannelId) return;
+
+  if (discordLogQueue.length > 50) {
+    discordLogQueue.shift();
+  }
+  discordLogQueue.push(entry);
+
+  if (!discordClient?.isReady?.()) {
+    return;
+  }
+
+  if (!discordFlushTimer) {
+    discordFlushTimer = setTimeout(() => {
+      flushDiscordLogQueue().catch(() => {});
+    }, DISCORD_BATCH_FLUSH_MS);
+    discordFlushTimer.unref?.();
+  }
 }
 
 function recordEntry(
@@ -208,15 +416,24 @@ function recordEntry(
   category,
   rawMessage,
   metadata = null,
-  { persistDb = level !== "info" } = {}
+  { persistDb = level !== "info", sendDiscord = level !== "info" || persistDb } = {}
 ) {
   const timestamp = new Date().toISOString();
-  const cleanCategory = String(category || "SYSTEM")
+  const cleanCategory = stripEmojis(String(category || "SYSTEM"))
     .replace(/^\[|\]$/g, "")
     .trim()
     .toUpperCase();
   const message = sanitizeLogText(rawMessage);
-  const cleanMeta = sanitizeMetadata(metadata);
+  const baseMeta = sanitizeMetadata(metadata) || {};
+
+  if (level === "error" || level === "warn") {
+    const autoCause = baseMeta.cause || diagnoseErrorCause(message, baseMeta);
+    if (autoCause) {
+      baseMeta.cause = sanitizeLogText(autoCause);
+    }
+  }
+
+  const cleanMeta = Object.keys(baseMeta).length > 0 ? baseMeta : null;
 
   const entry = {
     timestamp,
@@ -252,8 +469,8 @@ function recordEntry(
     writeToDatabaseLog(entry).catch(() => {});
   }
 
-  if ((level === "error" || level === "warn") && !throttled) {
-    forwardToDiscordLogChannel(entry).catch(() => {});
+  if (sendDiscord && !throttled) {
+    enqueueDiscordLog(entry);
   }
 
   return entry;
@@ -261,6 +478,12 @@ function recordEntry(
 
 export function attachLoggerClient(client) {
   discordClient = client;
+  if (discordLogQueue.length > 0 && !discordFlushTimer) {
+    discordFlushTimer = setTimeout(() => {
+      flushDiscordLogQueue().catch(() => {});
+    }, 500);
+    discordFlushTimer.unref?.();
+  }
 }
 
 export function getRecentLogs({ level = null, category = null, limit = 50 } = {}) {
@@ -282,12 +505,14 @@ export const logger = {
   warn(category, message, metadata = null, options = {}) {
     return recordEntry("warn", category, message, metadata, {
       persistDb: true,
+      sendDiscord: true,
       ...options,
     });
   },
   error(category, message, metadata = null, options = {}) {
     return recordEntry("error", category, message, metadata, {
       persistDb: true,
+      sendDiscord: true,
       ...options,
     });
   },
