@@ -207,7 +207,6 @@ async function fetchRegisteredStreamers({ forceRefresh = false } = {}) {
         "REGISTRATION",
         `Gagal memuat daftar streamer dari Supabase: ${error.message}`,
         {
-          location: "src/services/registration.js -> fetchRegisteredStreamers",
           errorDetails: error.details || error.message,
           usingCachedFallback: Array.isArray(cachedRegisteredStreamers),
         }
