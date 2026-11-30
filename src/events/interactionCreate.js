@@ -175,7 +175,6 @@ export default {
           "INTERACTION",
           `Interaksi Discord timeout atau kedaluwarsa pada customId=${interaction.customId || "unknown"} (${elapsed}ms): ${safeMessage}`,
           {
-            location: "src/events/interactionCreate.js -> execute",
             customId: interaction.customId || "unknown",
             userId: interaction.user?.id,
             username: interaction.user?.username,
@@ -190,7 +189,6 @@ export default {
         "INTERACTION",
         `Gagal memproses interaksi customId=${interaction.customId || "unknown"} oleh user=${interaction.user?.username || interaction.user?.id} (${elapsed}ms): ${safeMessage}`,
         {
-          location: "src/events/interactionCreate.js -> execute",
           customId: interaction.customId || "unknown",
           userId: interaction.user?.id,
           username: interaction.user?.username,
@@ -224,7 +222,6 @@ export default {
           "INTERACTION",
           `Gagal mengirim balasan error interaksi: ${sanitizeUserErrorMessage(replyErr?.message)}`,
           {
-            location: "src/events/interactionCreate.js -> execute (reply fallback)",
             customId: interaction.customId || "unknown",
             userId: interaction.user?.id,
             errorCode: replyErr?.code,
