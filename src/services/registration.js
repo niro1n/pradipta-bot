@@ -36,6 +36,9 @@ export const pendingRegistrations = new Map();
 const ownedAccountsCache = new Map();
 const memberCacheByDiscordId = new Map();
 const activeEphemeralByUser = new Map();
+const STREAMERS_CACHE_TTL_MS = 30 * 1000;
+let cachedRegisteredStreamers = null;
+let cachedStreamersFetchedAt = 0;
 let panelRefreshPromise = null;
 
 function pruneExpiredStates() {
@@ -174,7 +177,22 @@ function formatPlatformName(platform) {
   return platform === "youtube" ? "YouTube" : "TikTok";
 }
 
-async function fetchRegisteredStreamers() {
+export function updateRegisteredStreamersCache(accounts) {
+  if (!Array.isArray(accounts)) return;
+  cachedRegisteredStreamers = accounts;
+  cachedStreamersFetchedAt = Date.now();
+}
+
+async function fetchRegisteredStreamers({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    Array.isArray(cachedRegisteredStreamers) &&
+    now - cachedStreamersFetchedAt < STREAMERS_CACHE_TTL_MS
+  ) {
+    return cachedRegisteredStreamers;
+  }
+
   const { data: accounts, error } = await supabase
     .from("stream_accounts")
     .select(
@@ -184,9 +202,21 @@ async function fetchRegisteredStreamers() {
     .order("created_at", { ascending: true });
 
   if (error || !accounts) {
-    return [];
+    if (error) {
+      logger.error(
+        "REGISTRATION",
+        `Gagal memuat daftar streamer dari Supabase: ${error.message}`,
+        {
+          location: "src/services/registration.js -> fetchRegisteredStreamers",
+          errorDetails: error.details || error.message,
+          usingCachedFallback: Array.isArray(cachedRegisteredStreamers),
+        }
+      );
+    }
+    return cachedRegisteredStreamers || [];
   }
 
+  updateRegisteredStreamersCache(accounts);
   return accounts;
 }
 
@@ -269,14 +299,24 @@ export async function handleViewStreamers(
   interaction,
   { platformFilter = "all", page = 0, inlineUpdate = false } = {}
 ) {
-  if (inlineUpdate) {
-    await interaction.deferUpdate();
+  const hasWarmCache = Array.isArray(cachedRegisteredStreamers);
+  let allAccounts;
+
+  if (hasWarmCache) {
+    allAccounts = cachedRegisteredStreamers;
+    if (Date.now() - cachedStreamersFetchedAt >= STREAMERS_CACHE_TTL_MS) {
+      fetchRegisteredStreamers({ forceRefresh: true }).catch(() => {});
+    }
   } else {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    await registerActiveEphemeral(interaction.user.id, interaction);
+    if (inlineUpdate) {
+      await interaction.deferUpdate();
+    } else {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      await registerActiveEphemeral(interaction.user.id, interaction);
+    }
+    allAccounts = await fetchRegisteredStreamers({ forceRefresh: true });
   }
 
-  const allAccounts = await fetchRegisteredStreamers();
   const youtubeAccounts = allAccounts.filter((a) => a.platform === "youtube");
   const tiktokAccounts = allAccounts.filter((a) => a.platform === "tiktok");
 
@@ -377,14 +417,37 @@ export async function handleViewStreamers(
     components.push(pageRow);
   }
 
-  await interaction.editReply({
-    content: null,
-    embeds: [embed],
-    components,
-    allowedMentions: {
-      parse: [],
-    },
-  });
+  if (hasWarmCache) {
+    if (inlineUpdate) {
+      await interaction.update({
+        content: null,
+        embeds: [embed],
+        components,
+        allowedMentions: {
+          parse: [],
+        },
+      });
+    } else {
+      await interaction.reply({
+        embeds: [embed],
+        components,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: {
+          parse: [],
+        },
+      });
+      await registerActiveEphemeral(interaction.user.id, interaction);
+    }
+  } else {
+    await interaction.editReply({
+      content: null,
+      embeds: [embed],
+      components,
+      allowedMentions: {
+        parse: [],
+      },
+    });
+  }
 
   scheduleEphemeralAutoDelete(interaction.user.id, interaction, 60000);
 }
@@ -412,7 +475,9 @@ async function performRegistrationPanelSync(client) {
     return null;
   }
 
-  const registeredAccounts = await fetchRegisteredStreamers();
+  const registeredAccounts = await fetchRegisteredStreamers({
+    forceRefresh: true,
+  });
   fetchStreamerStats().catch(() => {});
   const payload = buildRegistrationPanelPayload(registeredAccounts);
 
